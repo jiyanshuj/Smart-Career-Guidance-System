@@ -33,12 +33,7 @@ def verify_setup():
     for var, description in required_vars.items():
         value = os.getenv(var)
         if value:
-            # Show only first and last few characters for security
-            if len(value) > 20:
-                masked = f"{value[:8]}...{value[-8:]}"
-            else:
-                masked = f"{value[:4]}...{value[-4:]}"
-            print(f"✓ {var:40s} {masked}")
+            print(f"✓ {var:40s} [SET]")
         else:
             print(f"✗ {var:40s} MISSING")
             all_present = False

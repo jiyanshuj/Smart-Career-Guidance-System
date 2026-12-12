@@ -2,6 +2,16 @@ import React, { useState } from 'react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar, PieChart, Pie, Cell } from 'recharts';
 import { Award, CheckCircle, TrendingUp, Target, BookOpen, XCircle, Share2, Download, ChevronDown, ChevronUp, Calendar, Trophy, MapPin, ExternalLink } from 'lucide-react';
 
+const safeHttpUrl = (url) => {
+  if (!url || typeof url !== 'string') return null;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+};
+
 const ResultPage = ({ result, onRetakeQuiz, onViewProfile }) => {
   const [activeTab, setActiveTab] = useState('overview');
   const [showQuestionDetails, setShowQuestionDetails] = useState(false);
@@ -347,9 +357,9 @@ const ResultPage = ({ result, onRetakeQuiz, onViewProfile }) => {
                     <div className="bg-blue-500/10 border border-blue-500/30 rounded-lg p-3 mb-3">
                       <p className="text-blue-300 text-sm font-semibold">📈 {path.growth}</p>
                     </div>
-                    {path.learn_more_url && (
+                    {safeHttpUrl(path.learn_more_url) && (
                       <a
-                        href={path.learn_more_url}
+                        href={safeHttpUrl(path.learn_more_url)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="group inline-flex items-center gap-2 text-white/60 transition-colors hover:text-white text-sm font-semibold"
@@ -387,9 +397,9 @@ const ResultPage = ({ result, onRetakeQuiz, onViewProfile }) => {
                             <span className="mt-1 flex-shrink-0 text-white/60">✓</span>
                             <div className="flex-1">
                               <span className="text-gray-300">{actionText}</span>
-                              {actionUrl && (
+                              {safeHttpUrl(actionUrl) && (
                                 <a
-                                  href={actionUrl}
+                                  href={safeHttpUrl(actionUrl)}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="group ml-2 inline-flex items-center gap-1 text-sm font-semibold text-white/60 transition-colors hover:text-white"
@@ -431,9 +441,9 @@ const ResultPage = ({ result, onRetakeQuiz, onViewProfile }) => {
                     <h4 className="text-xl font-bold text-white mb-2">{resource.title}</h4>
                     <p className="text-gray-400 text-sm mb-2">{resource.platform}</p>
                     <p className="text-gray-300 mb-4">{resource.focus}</p>
-                    {resource.url && (
+                    {safeHttpUrl(resource.url) && (
                       <a
-                        href={resource.url}
+                        href={safeHttpUrl(resource.url)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-2 bg-green-600 text-white px-4 py-2 rounded-lg font-semibold hover:bg-green-700 transition-all text-sm group"

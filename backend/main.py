@@ -1,9 +1,11 @@
-from flask import Flask, request, jsonify       
+from flask import Flask, request, jsonify
 from flask_cors import CORS
 from datetime import datetime
 import os
 import json
 import time
+import secrets
+from urllib.parse import urlparse
 import google.generativeai as genai
 from db import db, init_db
 from user_supabase import User
@@ -12,8 +14,17 @@ from dotenv import load_dotenv
 load_dotenv()
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'your-secret-key-here')
-CORS(app, supports_credentials=True, origins=["*"])
+app.config['SECRET_KEY'] = os.getenv('SECRET_KEY') or secrets.token_hex(32)
+
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        'ALLOWED_ORIGINS',
+        'http://localhost:5173,http://127.0.0.1:5173,https://smart-career-guidance-system.vercel.app'
+    ).split(',')
+    if o.strip()
+]
+CORS(app, supports_credentials=True, origins=ALLOWED_ORIGINS)
 
 # Configure Gemini API
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY')
@@ -44,67 +55,65 @@ def wait_for_rate_limit():
 
 # ==================== AUTH MIDDLEWARE ====================
 
+def _is_allowed_clerk_issuer(issuer: str) -> bool:
+    """Validate Clerk issuer against configured CLERK_ISSUER or verified Clerk domain."""
+    if not issuer:
+        return False
+    configured = os.getenv('CLERK_ISSUER', '').rstrip('/')
+    parsed = urlparse(issuer)
+    if parsed.scheme != 'https' or not parsed.netloc:
+        return False
+    if configured:
+        return issuer.rstrip('/') == configured
+    return parsed.netloc.endswith('.clerk.accounts.dev') or parsed.netloc.endswith('.clerk.com')
+
+
 def verify_clerk_token():
-    """Verify Clerk authentication token from header"""
+    """Verify Clerk authentication JWT strictly using allowlisted issuer JWKS."""
     auth_header = request.headers.get('Authorization')
     if not auth_header or not auth_header.startswith('Bearer '):
         return None
-    
-    token = auth_header.split('Bearer ')[1]
-    
-    if os.getenv('FLASK_ENV') == 'development':
-        try:
-            import jwt
-            decoded = jwt.decode(token, options={"verify_signature": False})
-            clerk_user_id = decoded.get('sub')
-            if clerk_user_id:
-                return clerk_user_id
-        except Exception as e:
-            print(f"Token decode error: {e}")
-            return None
-    
+
+    token = auth_header.split('Bearer ', 1)[1].strip()
+    if not token:
+        return None
+
     try:
         import jwt
         import requests
-        from urllib.parse import urlparse
-        
-        try:
-            unverified = jwt.decode(token, options={"verify_signature": False})
-            issuer = unverified.get('iss', '')
-            if issuer:
-                parsed = urlparse(issuer)
-                clerk_domain = parsed.netloc
-            else:
-                clerk_domain = os.getenv('CLERK_FRONTEND_API', 'clerk.example.com')
-        except:
-            clerk_domain = os.getenv('CLERK_FRONTEND_API', 'clerk.example.com')
-        
-        jwks_url = f"https://{clerk_domain}/.well-known/jwks.json"
+
+        unverified = jwt.decode(token, options={"verify_signature": False})
+        issuer = (unverified.get('iss') or '').rstrip('/')
+        if not _is_allowed_clerk_issuer(issuer):
+            return None
+
+        jwks_url = f"{issuer}/.well-known/jwks.json"
         jwks_response = requests.get(jwks_url, timeout=5)
+        jwks_response.raise_for_status()
         jwks = jwks_response.json()
-        
+
         unverified_header = jwt.get_unverified_header(token)
-        rsa_key = {}
-        
-        for key in jwks["keys"]:
-            if key["kid"] == unverified_header["kid"]:
-                rsa_key = {
-                    "kty": key["kty"],
-                    "kid": key["kid"],
-                    "use": key["use"],
-                    "n": key["n"],
-                    "e": key["e"]
-                }
-        
-        if rsa_key:
-            payload = jwt.decode(token, rsa_key, algorithms=["RS256"])
-            return payload.get('sub')
-        
+        rsa_key = None
+        for key in jwks.get("keys", []):
+            if key.get("kid") == unverified_header.get("kid"):
+                rsa_key = jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(key))
+                break
+
+        if not rsa_key:
+            return None
+
+        payload = jwt.decode(
+            token,
+            rsa_key,
+            algorithms=["RS256"],
+            issuer=issuer,
+            options={"verify_aud": False},
+        )
+        return payload.get('sub')
+
     except Exception as e:
-        print(f"Token verification error: {e}")
+        print(f"Token verification error: {type(e).__name__}")
         return None
-    
-    return None
 
 def require_auth(f):
     """Decorator to require authentication"""
@@ -121,24 +130,25 @@ def require_auth(f):
 # ==================== AUTH ROUTES ====================
 
 @app.route('/api/auth/sync', methods=['POST'])
+@require_auth
 def sync_user():
-    """Sync Clerk user to Supabase database"""
-    data = request.json
-    clerk_id = data.get('clerk_id')
-    email = data.get('email')
-    name = data.get('name')
-    
-    if not all([clerk_id, email, name]):
-        return jsonify({'error': 'Missing required fields: clerk_id, email, name'}), 400
-    
+    """Sync authenticated Clerk user to Supabase database."""
+    data = request.get_json(silent=True) or {}
+    clerk_id = request.clerk_user_id
+    email = (data.get('email') or '').strip()
+    name = (data.get('name') or 'User').strip()[:120]
+
+    if not email:
+        return jsonify({'error': 'Missing required field: email'}), 400
+
     user = User.sync_clerk_user(clerk_id, email, name)
-    
+
     if user:
         return jsonify({
             'message': 'User synced successfully',
             'user': user
         }), 200
-    
+
     return jsonify({'error': 'Failed to sync user'}), 500
 
 @app.route('/api/auth/me', methods=['GET'])
@@ -153,13 +163,17 @@ def get_current_user():
 
 # ==================== QUIZ ROUTES ====================
 
+ALLOWED_LANGUAGES = {'python', 'java', 'cpp', 'javascript', 'csharp', 'go', 'ruby', 'c'}
+
+
 @app.route('/api/quiz/generate', methods=['POST'])
 @require_auth
 def generate_quiz():
     """Generate quiz - SINGLE API call optimized for 2 RPM limit"""
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     difficulty = normalize_difficulty(data.get('difficulty', 'moderate'))
-    language = data.get('language', 'python')
+    raw_language = str(data.get('language', 'python')).strip().lower()
+    language = raw_language if raw_language in ALLOWED_LANGUAGES else 'python'
 
     print(f"\n{'='*60}")
     print(f"🎯 Generating quiz: {difficulty} difficulty, {language}")
@@ -216,21 +230,15 @@ def generate_quiz():
         # Retrieve stored questions with their database IDs
         stored_questions = db.get_quiz_questions(quiz_id)
 
-        # Format questions for response
+        # Format questions for client response WITHOUT exposing answer key or explanation
         questions_with_db_ids = []
         for sq in stored_questions:
             questions_with_db_ids.append({
                 'id': sq['id'],  # UUID from Supabase
                 'question': sq['question'],
                 'options': json.loads(sq['options']),
-                'correct_answer': sq['correct_answer'],
-                'category': sq['category'],
-                'explanation': sq.get('explanation', '')
+                'category': sq['category']
             })
-
-        print(f"\n✅ Quiz {quiz_id} created with {len(questions_with_db_ids)} questions")
-        print(f"   Sample question IDs: {[str(q['id'])[:8] for q in questions_with_db_ids[:5]]}")
-        print(f"{'='*60}\n")
 
         return jsonify({
             'quiz_id': quiz_id,
@@ -239,47 +247,39 @@ def generate_quiz():
         }), 200
 
     except Exception as e:
-        print(f"\n❌ Error: {e}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({'error': 'Failed to generate quiz', 'details': str(e)}), 500
+        print(f"Error generating quiz: {type(e).__name__}")
+        return jsonify({'error': 'Failed to generate quiz'}), 500
 
 @app.route('/api/quiz/submit', methods=['POST'])
 @require_auth
 def submit_quiz():
     """Submit quiz and get results"""
-    data = request.json
+    data = request.get_json(silent=True) or {}
     quiz_id = data.get('quiz_id')
-    answers = data.get('answers', {})
+    answers = data.get('answers') or {}
 
-    if not quiz_id:
-        return jsonify({'error': 'quiz_id is required'}), 400
+    if not quiz_id or not isinstance(answers, dict):
+        return jsonify({'error': 'quiz_id and answers are required'}), 400
 
-    # For Supabase, question IDs are UUIDs (strings)
-    # Normalize answers to use string keys
-    normalized_answers = {}
-    for key, value in answers.items():
-        normalized_answers[str(key)] = value
-
-    print(f"\n🔍 Received submission:")
-    print(f"   Quiz ID: {quiz_id}")
-    print(f"   Original answers: {len(answers)} answers")
-    print(f"   Normalized answers: {len(normalized_answers)} answers")
-    print(f"   Sample answer keys: {list(normalized_answers.keys())[:5]}")
+    normalized_answers = {str(key): value for key, value in answers.items()}
 
     user = User.get_by_clerk_id(request.clerk_user_id)
-    
     if not user:
         return jsonify({'error': 'User not found. Please try logging in again.'}), 404
-    
+
+    # Prevent IDOR: verify the quiz session belongs to the authenticated user
+    quiz_session = db.get_quiz_session(quiz_id)
+    if not quiz_session:
+        return jsonify({'error': 'Quiz session not found'}), 404
+    if quiz_session.get('user_id') != user['id']:
+        return jsonify({'error': 'Forbidden'}), 403
+
     try:
         result = evaluate_quiz_with_gemini(quiz_id, normalized_answers, user['id'])
         return jsonify(result), 200
     except Exception as e:
-        print(f"❌ Error evaluating quiz: {e}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({'error': 'Failed to evaluate quiz', 'details': str(e)}), 500
+        print(f"Error evaluating quiz: {type(e).__name__}")
+        return jsonify({'error': 'Failed to evaluate quiz'}), 500
 
 # ==================== PROFILE ROUTES ====================
 
@@ -295,8 +295,10 @@ def get_profile():
 @require_auth
 def update_profile():
     """Update user profile"""
-    data = request.json
+    data = request.get_json(silent=True) or {}
     user = User.get_by_clerk_id(request.clerk_user_id)
+    if not user:
+        return jsonify({'error': 'User not found'}), 404
     success = User.update_profile(user['id'], data)
     
     if success:
@@ -1016,13 +1018,41 @@ Make URLs relevant to {domain} domain. Use real platforms that exist."""
         if not has_urls:
             print("⚠️  No URLs in response, adding fallback URLs...")
             insights = add_fallback_urls(insights, domain)
-        
+
+        insights = sanitize_insight_urls(insights)
         print("✓ Comprehensive insights with URLs generated")
         return insights
         
     except Exception as e:
         print(f"⚠️  Insights fallback: {e}")
         return get_fallback_insights_with_urls(domain, total_correct)
+
+
+def _sanitize_http_url(url: str) -> str:
+    if not isinstance(url, str):
+        return ''
+    parsed = urlparse(url.strip())
+    if parsed.scheme in ('http', 'https') and parsed.netloc:
+        return url.strip()
+    return ''
+
+
+def sanitize_insight_urls(insights: dict) -> dict:
+    """Strip non-HTTP(S) schemes (e.g. javascript:) from LLM-generated URLs."""
+    if not isinstance(insights, dict):
+        return {}
+    for path in insights.get('career_paths') or []:
+        if isinstance(path, dict) and 'learn_more_url' in path:
+            path['learn_more_url'] = _sanitize_http_url(path.get('learn_more_url')) or None
+    for plan in insights.get('action_plan') or []:
+        if isinstance(plan, dict) and isinstance(plan.get('actions'), list):
+            for action in plan['actions']:
+                if isinstance(action, dict) and 'url' in action:
+                    action['url'] = _sanitize_http_url(action.get('url')) or None
+    for res in insights.get('learning_resources') or []:
+        if isinstance(res, dict) and 'url' in res:
+            res['url'] = _sanitize_http_url(res.get('url')) or None
+    return insights
 
 def add_fallback_urls(insights, domain):
     """Add fallback URLs if Gemini didn't provide them"""
@@ -1263,13 +1293,13 @@ def get_result_details(result_id):
             },
             'recommended_domain': result['recommended_domain'],
             'ai_insights': ai_insights,
-            'created_at': result['created_at']
+            'created_at': result.get('created_at') or result.get('completed_at')
         }), 200
         
     except Exception as e:
-        print(f"❌ Error fetching result: {e}")
+        print(f"Error fetching result: {type(e).__name__}")
         return jsonify({'error': 'Failed to fetch result'}), 500
 
 if __name__ == '__main__':
     port = int(os.getenv('PORT', 5000))
-    app.run(debug=os.getenv('FLASK_ENV') == 'development', port=port, host='0.0.0.0')
+    app.run(debug=False, port=port, host='0.0.0.0')

@@ -107,11 +107,15 @@ const AppContent = () => {
 
   const syncUser = async () => {
     try {
+      const token = await getToken();
+      if (!token) return;
       await fetch(`${API_BASE}/auth/sync`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
         body: JSON.stringify({
-          clerk_id: user.id,
           email: user.primaryEmailAddress?.emailAddress,
           name: user.fullName || user.firstName || 'User',
         }),
