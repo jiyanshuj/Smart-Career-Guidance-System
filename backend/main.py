@@ -3,6 +3,7 @@ from flask_cors import CORS
 from datetime import datetime
 import os
 import json
+import re
 import time
 import secrets
 from urllib.parse import urlparse
@@ -53,6 +54,26 @@ def wait_for_rate_limit():
     
     last_api_call_time = time.time()
 
+_EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,189}\.[^@\s]{2,24}$")
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_JWKS_CACHE = {}
+_JWKS_TTL_SEC = 600.0
+
+
+def _parse_positive_int(value, default):
+    try:
+        parsed = int(value) if value is not None else default
+        return parsed if parsed > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+@app.errorhandler(Exception)
+def handle_unhandled_exception(exc):
+    print(f"Unhandled error: {type(exc).__name__}")
+    return jsonify({'error': 'Internal server error'}), 500
+
+
 # ==================== AUTH MIDDLEWARE ====================
 
 def _is_allowed_clerk_issuer(issuer: str) -> bool:
@@ -87,10 +108,16 @@ def verify_clerk_token():
         if not _is_allowed_clerk_issuer(issuer):
             return None
 
-        jwks_url = f"{issuer}/.well-known/jwks.json"
-        jwks_response = requests.get(jwks_url, timeout=5)
-        jwks_response.raise_for_status()
-        jwks = jwks_response.json()
+        now = time.time()
+        cached = _JWKS_CACHE.get(issuer)
+        if cached and (now - cached[0]) < _JWKS_TTL_SEC:
+            jwks = cached[1]
+        else:
+            jwks_url = f"{issuer}/.well-known/jwks.json"
+            jwks_response = requests.get(jwks_url, timeout=5)
+            jwks_response.raise_for_status()
+            jwks = jwks_response.json()
+            _JWKS_CACHE[issuer] = (now, jwks)
 
         unverified_header = jwt.get_unverified_header(token)
         rsa_key = None
@@ -133,13 +160,23 @@ def require_auth(f):
 @require_auth
 def sync_user():
     """Sync authenticated Clerk user to Supabase database."""
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Invalid JSON object payload'}), 400
     clerk_id = request.clerk_user_id
-    email = (data.get('email') or '').strip()
-    name = (data.get('name') or 'User').strip()[:120]
+    email = data.get('email')
+    name = data.get('name') or 'User'
 
-    if not email:
+    if not isinstance(email, str) or not email.strip():
         return jsonify({'error': 'Missing required field: email'}), 400
+    email = email.strip()
+    if len(email) > 254 or not _EMAIL_RE.fullmatch(email):
+        return jsonify({'error': 'Invalid email format'}), 400
+
+    if not isinstance(name, str) or not name.strip():
+        name = 'User'
+    else:
+        name = name.strip()[:120]
 
     user = User.sync_clerk_user(clerk_id, email, name)
 
@@ -170,9 +207,15 @@ ALLOWED_LANGUAGES = {'python', 'java', 'cpp', 'javascript', 'csharp', 'go', 'rub
 @require_auth
 def generate_quiz():
     """Generate quiz - SINGLE API call optimized for 2 RPM limit"""
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Invalid JSON object payload'}), 400
     difficulty = normalize_difficulty(data.get('difficulty', 'moderate'))
     raw_language = str(data.get('language', 'python')).strip().lower()
+    if len(raw_language) > 30:
+        return jsonify({'error': 'Invalid language parameter'}), 400
     language = raw_language if raw_language in ALLOWED_LANGUAGES else 'python'
 
     print(f"\n{'='*60}")
@@ -254,14 +297,28 @@ def generate_quiz():
 @require_auth
 def submit_quiz():
     """Submit quiz and get results"""
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Invalid JSON object payload'}), 400
     quiz_id = data.get('quiz_id')
-    answers = data.get('answers') or {}
+    answers = data.get('answers')
 
-    if not quiz_id or not isinstance(answers, dict):
-        return jsonify({'error': 'quiz_id and answers are required'}), 400
+    if not isinstance(quiz_id, str) or not _ID_RE.fullmatch(quiz_id.strip()):
+        return jsonify({'error': 'Valid quiz_id is required'}), 400
+    quiz_id = quiz_id.strip()
 
-    normalized_answers = {str(key): value for key, value in answers.items()}
+    if answers is None:
+        answers = {}
+    if not isinstance(answers, dict) or len(answers) > 50:
+        return jsonify({'error': 'answers must be an object with at most 50 entries'}), 400
+
+    normalized_answers = {}
+    for key, value in answers.items():
+        if not isinstance(key, str) or not _ID_RE.fullmatch(key.strip()):
+            return jsonify({'error': 'Invalid question ID in answers'}), 400
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 3):
+            return jsonify({'error': 'Answer choices must be integers between 0 and 3'}), 400
+        normalized_answers[key.strip()] = value
 
     user = User.get_by_clerk_id(request.clerk_user_id)
     if not user:
@@ -288,14 +345,20 @@ def submit_quiz():
 def get_profile():
     """Get user profile"""
     user = User.get_by_clerk_id(request.clerk_user_id)
+    if not user:
+        return jsonify({'error': 'User not found'}), 404
     user_data = User.get_profile(user['id'])
+    if not user_data:
+        return jsonify({'error': 'Profile not found'}), 404
     return jsonify(user_data), 200
 
 @app.route('/api/profile/update', methods=['PUT'])
 @require_auth
 def update_profile():
     """Update user profile"""
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Invalid JSON object payload'}), 400
     user = User.get_by_clerk_id(request.clerk_user_id)
     if not user:
         return jsonify({'error': 'User not found'}), 404
@@ -310,6 +373,8 @@ def update_profile():
 def get_attempts():
     """Get quiz attempts"""
     user = User.get_by_clerk_id(request.clerk_user_id)
+    if not user:
+        return jsonify({'error': 'User not found'}), 404
     attempts = User.get_attempts(user['id'])
     return jsonify({'attempts': attempts}), 200
 
@@ -1262,8 +1327,10 @@ def get_fallback_insights_with_urls(domain, score):
 @app.route('/api/results/<result_id>', methods=['GET'])
 def get_result_details(result_id):
     """Get detailed results for sharing - public endpoint"""
+    if not _ID_RE.fullmatch((result_id or '').strip()):
+        return jsonify({'error': 'Invalid result ID'}), 400
     try:
-        result = db.get_result_by_id(result_id)
+        result = db.get_result_by_id(result_id.strip())
         
         if not result:
             return jsonify({'error': 'Result not found'}), 404
@@ -1275,8 +1342,14 @@ def get_result_details(result_id):
         quiz_id = result['quiz_id']
         questions = db.get_quiz_questions(quiz_id)
         
-        # Parse AI insights
-        ai_insights = json.loads(result['ai_insights']) if result.get('ai_insights') else None
+        # Parse and sanitize AI insights
+        ai_insights = None
+        if result.get('ai_insights'):
+            try:
+                parsed_insights = json.loads(result['ai_insights']) if isinstance(result['ai_insights'], str) else result['ai_insights']
+                ai_insights = sanitize_insight_urls(parsed_insights)
+            except (json.JSONDecodeError, TypeError):
+                ai_insights = None
         
         return jsonify({
             'result_id': result['id'],
@@ -1301,5 +1374,5 @@ def get_result_details(result_id):
         return jsonify({'error': 'Failed to fetch result'}), 500
 
 if __name__ == '__main__':
-    port = int(os.getenv('PORT', 5000))
+    port = _parse_positive_int(os.getenv('PORT'), 5000)
     app.run(debug=False, port=port, host='0.0.0.0')

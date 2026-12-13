@@ -8,8 +8,11 @@ import ResultPage from './components/ResultPage';
 import VortexBackground from './components/VortexBackground';
 import { ChevronsRight, Sparkles } from 'lucide-react';
 
-const CLERK_PUBLISHABLE_KEY = 'pk_test_Y29udGVudC1lbXUtMTguY2xlcmsuYWNjb3VudHMuZGV2JA';
-const API_BASE = 'https://smart-career-guidance-system-thig.onrender.com/api';
+import { API_BASE } from './api';
+
+const CLERK_PUBLISHABLE_KEY =
+  import.meta.env.VITE_CLERK_PUBLISHABLE_KEY ||
+  'pk_test_Y29udGVudC1lbXUtMTguY2xlcmsuYWNjb3VudHMuZGV2JA';
 
 const NavBar = ({ page, setPage, isSignedIn, scrolled }) => {
   const link = (active) =>
