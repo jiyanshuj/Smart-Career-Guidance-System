@@ -1,9 +1,11 @@
 """
 User management module for Supabase
 """
-from datetime import datetime
 import json
+import re
 from db import db
+
+_EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,189}\.[^@\s]{2,24}$")
 
 
 class User:
@@ -44,7 +46,7 @@ class User:
             return None
             
         except Exception as e:
-            print(f"❌ Error syncing user: {e}")
+            print(f"❌ Error syncing user: {type(e).__name__}")
             return None
     
     @staticmethod
@@ -54,7 +56,7 @@ class User:
             user = db.get_user_by_clerk_id(clerk_id)
             return user
         except Exception as e:
-            print(f"❌ Error getting user: {e}")
+            print(f"❌ Error getting user: {type(e).__name__}")
             return None
     
     @staticmethod
@@ -64,17 +66,7 @@ class User:
             user = db.get_user_by_id(user_id)
             return user
         except Exception as e:
-            print(f"❌ Error getting user by id: {e}")
-            return None
-    
-    @staticmethod
-    def get_by_email(email):
-        """Get user by email"""
-        try:
-            result = db.client.table('users').select('*').eq('email', email).execute()
-            return result.data[0] if result.data else None
-        except Exception as e:
-            print(f"❌ Error getting user by email: {e}")
+            print(f"❌ Error getting user by id: {type(e).__name__}")
             return None
     
     @staticmethod
@@ -101,8 +93,8 @@ class User:
                 if result.get('ai_insights'):
                     try:
                         ai_insights = json.loads(result['ai_insights']) if isinstance(result['ai_insights'], str) else result['ai_insights']
-                    except:
-                        pass
+                    except (json.JSONDecodeError, TypeError):
+                        ai_insights = None
                 
                 formatted_results.append({
                     'id': result['id'],
@@ -137,37 +129,39 @@ class User:
             return profile
             
         except Exception as e:
-            print(f"❌ Error getting profile: {e}")
-            import traceback
-            traceback.print_exc()
+            print(f"❌ Error getting profile: {type(e).__name__}")
             return None
     
     @staticmethod
     def update_profile(user_id, data):
         """Update user profile"""
         try:
-            # Get user's clerk_id first
+            if not isinstance(data, dict):
+                return False
             user = db.get_user_by_id(user_id)
             if not user:
                 return False
-            
-            # Prepare update data
+
             update_data = {}
-            allowed_fields = ['name', 'email', 'degree']
-            
-            for field in allowed_fields:
-                if field in data and data[field]:
-                    update_data[field] = data[field]
-            
+            if isinstance(data.get('name'), str) and data['name'].strip():
+                update_data['name'] = data['name'].strip()[:120]
+            if isinstance(data.get('degree'), str) and data['degree'].strip():
+                update_data['degree'] = data['degree'].strip()[:80]
+            if isinstance(data.get('email'), str) and data['email'].strip():
+                email = data['email'].strip()
+                if len(email) <= 254 and _EMAIL_RE.fullmatch(email):
+                    update_data['email'] = email
+                else:
+                    return False
+
             if not update_data:
                 return False
-            
-            # Update user
+
             updated_user = db.update_user(user['clerk_id'], **update_data)
             return updated_user is not None
-            
+
         except Exception as e:
-            print(f"❌ Error updating profile: {e}")
+            print(f"❌ Error updating profile: {type(e).__name__}")
             return False
     
     @staticmethod
@@ -187,8 +181,8 @@ class User:
                 if result.get('ai_insights'):
                     try:
                         ai_insights = json.loads(result['ai_insights']) if isinstance(result['ai_insights'], str) else result['ai_insights']
-                    except:
-                        pass
+                    except (json.JSONDecodeError, TypeError):
+                        ai_insights = None
                 
                 attempts.append({
                     'id': result['id'],
@@ -209,55 +203,5 @@ class User:
             return attempts
             
         except Exception as e:
-            print(f"❌ Error getting attempts: {e}")
-            import traceback
-            traceback.print_exc()
+            print(f"❌ Error getting attempts: {type(e).__name__}")
             return []
-    
-    @staticmethod
-    def get_improvement_data(user_id):
-        """Get data for improvement graph"""
-        try:
-            # Get all results ordered by completion date
-            results = db.get_user_results(user_id, limit=100)
-            
-            # Sort by completed_at ascending
-            results_sorted = sorted(results, key=lambda x: x['completed_at'])
-            
-            data = []
-            for idx, result in enumerate(results_sorted, 1):
-                data.append({
-                    'attempt': idx,
-                    'date': result['completed_at'],
-                    'total': result['total_score'],
-                    'programming': result.get('programming_score', 0),
-                    'analytics': result.get('analytics_score', 0),
-                    'testing': result.get('testing_score', 0)
-                })
-            
-            return data
-            
-        except Exception as e:
-            print(f"❌ Error getting improvement data: {e}")
-            return []
-    
-    @staticmethod
-    def delete_account(user_id):
-        """Delete user account and all associated data (cascade deletes automatically)"""
-        try:
-            # Get user's clerk_id
-            user = db.get_user_by_id(user_id)
-            if not user:
-                return False
-            
-            # Delete user (cascade will handle related records)
-            success = db.delete_user(user['clerk_id'])
-            
-            if success:
-                print(f"✓ Account deleted: {user['email']}")
-            
-            return success
-            
-        except Exception as e:
-            print(f"❌ Error deleting account: {e}")
-            return False
